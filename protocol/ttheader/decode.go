@@ -70,10 +70,10 @@ func Decode(ctx context.Context, in bufiox.Reader) (param DecodeParam, err error
 }
 
 func DecodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string, strInfo map[string]string) (param DecodeParam, err error) {
-	return decodeInto(ctx, in, intInfo, strInfo, nil)
+	return decodeInto(ctx, in, intInfo, strInfo, nil, nil)
 }
 
-func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string, strInfo map[string]string, sink HeaderSink) (param DecodeParam, err error) {
+func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string, strInfo map[string]string, sink HeaderSink, block HeaderBlockSink) (param DecodeParam, err error) {
 	var headerMeta []byte
 	headerMeta, err = in.Next(TTHeaderMetaSize)
 	if err != nil {
@@ -99,8 +99,20 @@ func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string
 	}
 
 	var headerInfo []byte
-	if headerInfo, err = in.Next(int(headerInfoSize)); err != nil {
-		return
+	var inBlock bool
+	if reader, ok := block.(interface {
+		ReadHeaderInfo(bufiox.Reader, int) ([]byte, error)
+	}); ok {
+		headerInfo, err = reader.ReadHeaderInfo(in, int(headerInfoSize))
+		if err != nil {
+			return
+		}
+		inBlock = headerInfo != nil
+	}
+	if !inBlock {
+		if headerInfo, err = in.Next(int(headerInfoSize)); err != nil {
+			return
+		}
 	}
 	param.ProtocolID = ProtocolID(headerInfo[0])
 	if err = checkProtocolID(headerInfo[0]); err != nil {
@@ -118,14 +130,17 @@ func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string
 		hdIdx++
 	}
 
-	var rawSink RawHeaderSink
-	if sink != nil {
-		rawSink, _ = sink.(RawHeaderSink)
-	}
-	param.IntInfo, param.StrInfo, err = readKVInfo(hdIdx, headerInfo, intInfo, strInfo, sink, rawSink)
-	if err != nil {
-		err = fmt.Errorf("ttHeader read kv info failed, %s, headerInfo=%#x", err.Error(), headerInfo)
-		return
+	if block == nil || !block.DecodeHeaderBlock(headerInfo, hdIdx) {
+		if inBlock {
+			// The generic sink can overwrite its block as it replays the fields.
+			headerInfo = append([]byte(nil), headerInfo...)
+		}
+		rawSink, _ := sink.(RawHeaderSink)
+		param.IntInfo, param.StrInfo, err = readKVInfo(hdIdx, headerInfo, intInfo, strInfo, sink, rawSink)
+		if err != nil {
+			err = fmt.Errorf("ttHeader read kv info failed, %s, headerInfo=%#x", err.Error(), headerInfo)
+			return
+		}
 	}
 
 	param.HeaderLen = int(uint32(headerInfoSize) + TTHeaderMetaSize)

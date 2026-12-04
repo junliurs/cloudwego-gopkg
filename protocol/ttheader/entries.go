@@ -48,11 +48,28 @@ type BatchRawHeaderSink interface {
 	EndIntBatch()
 }
 
+// HeaderBlockSink can consume the complete info section after the protocol
+// and transform prefix has been checked. On false it must leave the sink
+// unchanged so the ordinary decoder can replay the section, including errors.
+// The input bytes are borrowed for the duration of the call.
+type HeaderBlockSink interface {
+	HeaderSink
+	DecodeHeaderBlock(info []byte, fieldsAt int) bool
+}
+
 func DecodeTo(ctx context.Context, in bufiox.Reader, sink HeaderSink) (DecodeParam, error) {
 	if sink == nil {
 		return DecodeParam{}, fmt.Errorf("nil TTHeader sink")
 	}
-	return decodeInto(ctx, in, nil, nil, sink)
+	return decodeInto(ctx, in, nil, nil, sink, nil)
+}
+
+// DecodeToBlock offers whole-section decoding with the same wire semantics as DecodeTo.
+func DecodeToBlock(ctx context.Context, in bufiox.Reader, sink HeaderBlockSink) (DecodeParam, error) {
+	if sink == nil {
+		return DecodeParam{}, fmt.Errorf("nil TTHeader sink")
+	}
+	return decodeInto(ctx, in, nil, nil, sink, sink)
 }
 
 func EncodeEntries(ctx context.Context, param EncodeParam, headers HeaderEntries, out bufiox.Writer) ([]byte, error) {
