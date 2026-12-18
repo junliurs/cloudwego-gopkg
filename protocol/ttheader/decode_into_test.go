@@ -49,6 +49,44 @@ func reuseFrame(blocks ...[]byte) []byte {
 	return append(frame, info...)
 }
 
+func TestDecodeInfoMatchesDecode(t *testing.T) {
+	ctx := context.Background()
+	frame := reuseFrame(reuseStringBlock("first-only", "a"), reuseIntBlock(3, "caller"))
+	want, err := Decode(ctx, bufiox.NewBytesReader(frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := frame[:TTHeaderMetaSize]
+	totalLen := binary.BigEndian.Uint32(prefix[:4])
+	flags := HeaderFlags(binary.BigEndian.Uint16(prefix[6:8]))
+	seqID := int32(binary.BigEndian.Uint32(prefix[8:12]))
+	infoSize := uint32(binary.BigEndian.Uint16(prefix[12:14])) * 4
+
+	got, err := DecodeInfo(ctx, bufiox.NewBytesReader(frame[TTHeaderMetaSize:]),
+		totalLen, flags, seqID, infoSize)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("DecodeInfo got %+v, %v; want %+v", got, err, want)
+	}
+	sink := &entriesTestSink{}
+	gotSink, err := DecodeInfoTo(ctx, bufiox.NewBytesReader(frame[TTHeaderMetaSize:]),
+		totalLen, flags, seqID, infoSize, sink)
+	if err != nil {
+		t.Fatalf("DecodeInfoTo: %v", err)
+	}
+	if gotSink.Flags != want.Flags || gotSink.SeqID != want.SeqID ||
+		gotSink.ProtocolID != want.ProtocolID || gotSink.HeaderLen != want.HeaderLen ||
+		gotSink.PayloadLen != want.PayloadLen {
+		t.Fatalf("DecodeInfoTo got %+v; want scalar fields of %+v", gotSink, want)
+	}
+	if sink.ints[3] != "caller" || sink.strs["first-only"] != "a" {
+		t.Fatalf("DecodeInfoTo sink got ints=%v strs=%v", sink.ints, sink.strs)
+	}
+	if _, err := DecodeInfo(ctx, bufiox.NewBytesReader(frame[TTHeaderMetaSize:]),
+		totalLen, flags, seqID, 1); err == nil {
+		t.Fatal("DecodeInfo accepted an invalid header-info size")
+	}
+}
+
 func TestDecodeIntoReuseAndBlockOrder(t *testing.T) {
 	ctx := context.Background()
 	for _, tokenLast := range []bool{false, true} {

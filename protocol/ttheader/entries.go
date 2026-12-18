@@ -72,6 +72,52 @@ func DecodeToBlock(ctx context.Context, in bufiox.Reader, sink HeaderBlockSink) 
 	return decodeInto(ctx, in, nil, nil, sink, sink)
 }
 
+// DecodeInfo decodes the variable header-info section when the fixed 14 B
+// TTHeader prefix has already been consumed and validated by the transport.
+func DecodeInfo(ctx context.Context, in bufiox.Reader, totalLen uint32, flags HeaderFlags, seqID int32, headerInfoSize uint32) (DecodeParam, error) {
+	return decodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize, nil, nil, nil, nil)
+}
+
+// DecodeInfoInto is DecodeInfo with caller-provided maps.
+func DecodeInfoInto(ctx context.Context, in bufiox.Reader, totalLen uint32, flags HeaderFlags, seqID int32, headerInfoSize uint32, intInfo map[uint16]string, strInfo map[string]string) (DecodeParam, error) {
+	return decodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize, intInfo, strInfo, nil, nil)
+}
+
+// DecodeInfoTo is DecodeInfo with a header sink.
+func DecodeInfoTo(ctx context.Context, in bufiox.Reader, totalLen uint32, flags HeaderFlags, seqID int32, headerInfoSize uint32, sink HeaderSink) (DecodeParam, error) {
+	if sink == nil {
+		return DecodeParam{}, fmt.Errorf("nil TTHeader sink")
+	}
+	return decodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize, nil, nil, sink, nil)
+}
+
+// DecodeInfoToBlock is DecodeInfo with a whole-section header block sink.
+func DecodeInfoToBlock(ctx context.Context, in bufiox.Reader, totalLen uint32, flags HeaderFlags, seqID int32, headerInfoSize uint32, sink HeaderBlockSink) (DecodeParam, error) {
+	if sink == nil {
+		return DecodeParam{}, fmt.Errorf("nil TTHeader sink")
+	}
+	return decodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize, nil, nil, sink, sink)
+}
+
+// HeaderBlockSource exposes header entries without materializing a slice.
+// sharedFields implements it over the shared header block, so encoding walks
+// the block directly instead of building a 64-entry temporary array. Entry
+// must be stable for the duration of the call.
+type HeaderBlockSource interface {
+	Count() int
+	// Entry reports the i-th entry. op != 0 entries are tombstones and are
+	// skipped by the encoder.
+	Entry(i int) (kind, id uint16, op uint32, key, value string)
+}
+
+type sliceHeaderSource []HeaderEntry
+
+func (s sliceHeaderSource) Count() int { return len(s) }
+func (s sliceHeaderSource) Entry(i int) (uint16, uint16, uint32, string, string) {
+	e := &s[i]
+	return e.Kind, e.ID, e.Op, e.Key, e.Value
+}
+
 func EncodeEntries(ctx context.Context, param EncodeParam, headers HeaderEntries, out bufiox.Writer) ([]byte, error) {
 	if headers.StringKind == headers.IntKind {
 		return nil, fmt.Errorf("identical TTHeader entry kinds")
@@ -79,62 +125,97 @@ func EncodeEntries(ctx context.Context, param EncodeParam, headers HeaderEntries
 	if headers.IntCount < 0 || headers.IntCount > math.MaxUint16 || headers.StrCount < 0 || headers.StrCount > math.MaxUint16 {
 		return nil, fmt.Errorf("invalid TTHeader entry counts[%d,%d]", headers.IntCount, headers.StrCount)
 	}
+	src := sliceHeaderSource(headers.Entries)
+	if headers.GDPRIndex == 0 {
+		// Keep the historical contract: a GDPR token must be declared with
+		// its one-based index so the caller cannot silently lose the ACL
+		// block's special placement.
+		for i := range headers.Entries {
+			e := &headers.Entries[i]
+			if e.Op == 0 && e.Kind == headers.StringKind && e.Key == GDPRToken {
+				return nil, fmt.Errorf("unindexed TTHeader GDPR entry[%d]", i)
+			}
+		}
+	}
 	if headers.GDPRIndex != 0 {
 		if uint64(headers.GDPRIndex) > uint64(len(headers.Entries)) || headers.StrCount == 0 {
 			return nil, fmt.Errorf("invalid TTHeader GDPR index[%d]", headers.GDPRIndex)
 		}
-		entry := headers.Entries[headers.GDPRIndex-1]
-		if entry.Op != 0 || entry.Kind != headers.StringKind || entry.Key != GDPRToken {
+		kind, _, op, key, _ := src.Entry(int(headers.GDPRIndex - 1))
+		if op != 0 || kind != headers.StringKind || key != GDPRToken {
 			return nil, fmt.Errorf("invalid TTHeader GDPR entry[%d]", headers.GDPRIndex)
 		}
 	}
-	return encodeEntriesBlock(param, headers, out)
+	return encodeSource(param, src, headers.StringKind, headers.IntKind, headers.StrCount, headers.IntCount, out)
 }
 
-func encodeEntriesBlock(param EncodeParam, headers HeaderEntries, out bufiox.Writer) ([]byte, error) {
-	stringCount := headers.StrCount
+// EncodeBlockSource encodes entries straight from a source such as the shared
+// header block. strCount/intCount must include every op==0 entry of the
+// matching kind (including the GDPR token); the encoder validates the counts
+// while it computes the wire size.
+func EncodeBlockSource(ctx context.Context, param EncodeParam, src HeaderBlockSource,
+	strKind, intKind uint16, strCount, intCount int, out bufiox.Writer) ([]byte, error) {
+	if src == nil {
+		return nil, fmt.Errorf("nil TTHeader block source")
+	}
+	if strKind == intKind {
+		return nil, fmt.Errorf("identical TTHeader entry kinds")
+	}
+	if intCount < 0 || intCount > math.MaxUint16 || strCount < 0 || strCount > math.MaxUint16 {
+		return nil, fmt.Errorf("invalid TTHeader entry counts[%d,%d]", intCount, strCount)
+	}
+	return encodeSource(param, src, strKind, intKind, strCount, intCount, out)
+}
+
+func encodeSource(param EncodeParam, src HeaderBlockSource, strKind, intKind uint16, strCount, intCount int, out bufiox.Writer) ([]byte, error) {
+	count := src.Count()
+	stringCount := strCount
+	gdprValue := ""
+	gdprFound := false
 	size := 2
-	if headers.GDPRIndex != 0 {
+	stringsWritten, intsWritten := 0, 0
+	for i := 0; i < count; i++ {
+		kind, _, op, key, value := src.Entry(i)
+		if op > 1 || (kind != strKind && kind != intKind) {
+			return nil, fmt.Errorf("invalid TTHeader entry[%d] kind[%d] op[%d]", i, kind, op)
+		}
+		if op == 1 {
+			continue
+		}
+		if len(value) > math.MaxUint16 {
+			return nil, fmt.Errorf("TTHeader entry[%d] value too long", i)
+		}
+		if kind == strKind {
+			stringsWritten++
+			if key == GDPRToken {
+				if gdprFound {
+					return nil, fmt.Errorf("duplicate TTHeader GDPR entry[%d]", i)
+				}
+				gdprFound = true
+				gdprValue = value
+				continue
+			}
+			if len(key) > math.MaxUint16 {
+				return nil, fmt.Errorf("TTHeader entry[%d] key too long", i)
+			}
+			size += 4 + len(key) + len(value)
+		} else {
+			intsWritten++
+			size += 4 + len(value)
+		}
+	}
+	if stringsWritten != strCount || intsWritten != intCount {
+		return nil, fmt.Errorf("TTHeader entry count mismatch[%d,%d/%d,%d]", stringsWritten, intsWritten, strCount, intCount)
+	}
+	if gdprFound {
 		stringCount--
-		size += 3 + len(headers.Entries[headers.GDPRIndex-1].Value)
+		size += 3 + len(gdprValue)
 	}
 	if stringCount != 0 {
 		size += 3
 	}
-	if headers.IntCount != 0 {
+	if intCount != 0 {
 		size += 3
-	}
-	stringsWritten, intsWritten := 0, 0
-	for i := range headers.Entries {
-		entry := &headers.Entries[i]
-		if entry.Op > 1 || (entry.Kind != headers.StringKind && entry.Kind != headers.IntKind) {
-			return nil, fmt.Errorf("invalid TTHeader entry[%d] kind[%d] op[%d]", i, entry.Kind, entry.Op)
-		}
-		if entry.Op == 1 {
-			continue
-		}
-		if len(entry.Value) > math.MaxUint16 {
-			return nil, fmt.Errorf("TTHeader entry[%d] value too long", i)
-		}
-		if entry.Kind == headers.StringKind {
-			stringsWritten++
-			if entry.Key == GDPRToken {
-				if uint64(i)+1 != uint64(headers.GDPRIndex) {
-					return nil, fmt.Errorf("unindexed TTHeader GDPR entry[%d]", i)
-				}
-				continue
-			}
-			if len(entry.Key) > math.MaxUint16 {
-				return nil, fmt.Errorf("TTHeader entry[%d] key too long", i)
-			}
-			size += 4 + len(entry.Key) + len(entry.Value)
-		} else {
-			intsWritten++
-			size += 4 + len(entry.Value)
-		}
-	}
-	if stringsWritten != headers.StrCount || intsWritten != headers.IntCount {
-		return nil, fmt.Errorf("TTHeader entry count mismatch[%d,%d/%d,%d]", stringsWritten, intsWritten, headers.StrCount, headers.IntCount)
 	}
 	padding := (4 - size%4) % 4
 	size += padding
@@ -154,31 +235,31 @@ func encodeEntriesBlock(param EncodeParam, headers HeaderEntries, out bufiox.Wri
 	offset := TTHeaderMetaSize
 	buf[offset], buf[offset+1] = byte(param.ProtocolID), 0
 	offset += 2
-	if headers.GDPRIndex != 0 {
+	if gdprFound {
 		buf[offset] = byte(InfoIDACLToken)
-		offset = writeEntryString(buf, offset+1, headers.Entries[headers.GDPRIndex-1].Value)
+		offset = writeEntryString(buf, offset+1, gdprValue)
 	}
 	if stringCount > 0 {
 		buf[offset] = byte(InfoIDKeyValue)
 		binary.BigEndian.PutUint16(buf[offset+1:], uint16(stringCount))
 		offset += 3
-		for i := range headers.Entries {
-			entry := &headers.Entries[i]
-			if entry.Op == 0 && entry.Kind == headers.StringKind && entry.Key != GDPRToken {
-				offset = writeEntryString(buf, offset, entry.Key)
-				offset = writeEntryString(buf, offset, entry.Value)
+		for i := 0; i < count; i++ {
+			kind, _, op, key, value := src.Entry(i)
+			if op == 0 && kind == strKind && key != GDPRToken {
+				offset = writeEntryString(buf, offset, key)
+				offset = writeEntryString(buf, offset, value)
 			}
 		}
 	}
-	if headers.IntCount > 0 {
+	if intCount > 0 {
 		buf[offset] = byte(InfoIDIntKeyValue)
-		binary.BigEndian.PutUint16(buf[offset+1:], uint16(headers.IntCount))
+		binary.BigEndian.PutUint16(buf[offset+1:], uint16(intCount))
 		offset += 3
-		for i := range headers.Entries {
-			entry := &headers.Entries[i]
-			if entry.Op == 0 && entry.Kind == headers.IntKind {
-				binary.BigEndian.PutUint16(buf[offset:], entry.ID)
-				offset = writeEntryString(buf, offset+2, entry.Value)
+		for i := 0; i < count; i++ {
+			kind, id, op, _, value := src.Entry(i)
+			if op == 0 && kind == intKind {
+				binary.BigEndian.PutUint16(buf[offset:], id)
+				offset = writeEntryString(buf, offset+2, value)
 			}
 		}
 	}

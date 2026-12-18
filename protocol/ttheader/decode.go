@@ -84,15 +84,19 @@ func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string
 		return
 	}
 	totalLen := Bytes2Uint32NoCheck(headerMeta[:Size32])
-
-	flags := Bytes2Uint16NoCheck(headerMeta[Size16*3:])
-	param.Flags = HeaderFlags(flags)
-
-	seqID := Bytes2Uint32NoCheck(headerMeta[Size32*2 : Size32*3])
-	param.SeqID = int32(seqID)
-
+	flags := HeaderFlags(Bytes2Uint16NoCheck(headerMeta[Size16*3:]))
+	seqID := int32(Bytes2Uint32NoCheck(headerMeta[Size32*2 : Size32*3]))
 	// avoid uint16 * 4 overflow, using uint32 to convert the result of Bytes2Uint16NoCheck
 	headerInfoSize := uint32(Bytes2Uint16NoCheck(headerMeta[Size32*3:TTHeaderMetaSize])) * 4
+	return decodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize, intInfo, strInfo, sink, block)
+}
+
+// decodeInfo parses the variable header-info section after the fixed 14 B
+// prefix has already been consumed. The caller supplies the prefix fields;
+// this keeps the native ingress fast path from reading the same bytes twice.
+func decodeInfo(ctx context.Context, in bufiox.Reader, totalLen uint32, flags HeaderFlags, seqID int32, headerInfoSize uint32, intInfo map[uint16]string, strInfo map[string]string, sink HeaderSink, block HeaderBlockSink) (param DecodeParam, err error) {
+	param.Flags = flags
+	param.SeqID = seqID
 	if headerInfoSize > MaxHeaderSize || headerInfoSize < 2 {
 		err = fmt.Errorf("invalid header length[%d]", headerInfoSize)
 		return
@@ -124,11 +128,9 @@ func decodeInto(ctx context.Context, in bufiox.Reader, intInfo map[uint16]string
 		err = fmt.Errorf("need read %d transformIDs, but not enough", transformIDNum)
 		return
 	}
-	transformIDs := make([]uint8, transformIDNum)
-	for i := 0; i < transformIDNum; i++ {
-		transformIDs[i] = headerInfo[hdIdx]
-		hdIdx++
-	}
+	// The transform ids are validated for bounds but not consumed by this
+	// decoder; skip them without allocating a scratch slice per request.
+	hdIdx += transformIDNum
 
 	if block == nil || !block.DecodeHeaderBlock(headerInfo, hdIdx) {
 		if inBlock {
