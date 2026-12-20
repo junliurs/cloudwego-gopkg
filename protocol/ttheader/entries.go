@@ -48,6 +48,17 @@ type BatchRawHeaderSink interface {
 	EndIntBatch()
 }
 
+// BatchRawStrHeaderSink is an optional extension for sinks that can commit a
+// group of string entries with one block sync/seal. AddStrRaw is called
+// between BeginStrBatch and EndStrBatch; key and value alias the decoder buffer
+// and must be copied before returning.
+type BatchRawStrHeaderSink interface {
+	RawHeaderSink
+	BeginStrBatch(kvSize int)
+	AddStrRaw(key, value []byte)
+	EndStrBatch()
+}
+
 // HeaderBlockSink can consume the complete info section after the protocol
 // and transform prefix has been checked. On false it must leave the sink
 // unchanged so the ordinary decoder can replay the section, including errors.

@@ -273,6 +273,24 @@ func readStrKVInfo(idx *int, buf []byte, info map[string]string, sink HeaderSink
 	if kvSize <= 0 {
 		return false, nil
 	}
+	if batchSink, ok := raw.(BatchRawStrHeaderSink); ok {
+		batchSink.BeginStrBatch(int(kvSize))
+		defer batchSink.EndStrBatch()
+		for i := uint16(0); i < kvSize; i++ {
+			key, n, err := ReadString2BLenRaw(buf, *idx)
+			*idx += n
+			if err != nil {
+				return false, fmt.Errorf("error reading str kv info: %s", err.Error())
+			}
+			val, n, err := ReadString2BLenRaw(buf, *idx)
+			*idx += n
+			if err != nil {
+				return false, fmt.Errorf("error reading str kv info: %s", err.Error())
+			}
+			batchSink.AddStrRaw(key, val)
+		}
+		return true, nil
+	}
 	for i := uint16(0); i < kvSize; i++ {
 		if raw != nil {
 			key, n, err := ReadString2BLenRaw(buf, *idx)
